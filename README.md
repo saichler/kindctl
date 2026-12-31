@@ -1,2 +1,2 @@
-# l8kind
+# kindctl
 Kind setup for application testing

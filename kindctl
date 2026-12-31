@@ -6,12 +6,12 @@ set -euo pipefail
 
 CILIUM_VERSION="v1.20.6"
 CILIUM_CLI_VERSION="v0.20.3"
-CILIUM_CLI_DIR="${HOME}/.cache/l8kind/cilium-cli-${CILIUM_CLI_VERSION}"
+CILIUM_CLI_DIR="${HOME}/.cache/kindctl/cilium-cli-${CILIUM_CLI_VERSION}"
 CILIUM="${CILIUM_CLI_DIR}/cilium"
 # k8s-strip is built here, once, and served to each cluster by its own registry.
 K8S_STRIP_REPO="https://github.com/saichler/k8s-strip"
-K8S_STRIP_IMAGE="l8kind/k8s-strip:latest"
-K8S_STRIP_MANIFEST="${HOME}/.cache/l8kind/k8s-strip/k8s-strip.yaml"
+K8S_STRIP_IMAGE="kindctl/k8s-strip:latest"
+K8S_STRIP_MANIFEST="${HOME}/.cache/kindctl/k8s-strip/k8s-strip.yaml"
 # Pull-through caches: one registry container per upstream, on the "kind" network.
 REGISTRY_IMAGE="registry:3"
 # upstream as written in image names | short name | upstream URL
@@ -62,7 +62,7 @@ registry_up() {
   nodes="$(kind get nodes --name "${CLUSTER_NAME}" | grep -v external-load-balancer)"
   while IFS='|' read -r upstream short url; do
     name="kind-registry-${CLUSTER_NAME}-${short}"
-    docker run -d --name "${name}" --label "l8kind.cluster=${CLUSTER_NAME}" --network kind \
+    docker run -d --name "${name}" --label "kindctl.cluster=${CLUSTER_NAME}" --network kind \
       --restart unless-stopped -e "REGISTRY_PROXY_REMOTEURL=${url}" \
       -e OTEL_TRACES_EXPORTER=none "${REGISTRY_IMAGE}" >/dev/null
     for node in ${nodes}; do
@@ -88,7 +88,7 @@ build_k8s_strip() {
   require git
   latest="$(git ls-remote "${K8S_STRIP_REPO}" HEAD | cut -f1)" || latest=""
   if [ -f "${K8S_STRIP_MANIFEST}" ]; then
-    built="$(docker image inspect -f '{{index .Config.Labels "l8kind.commit"}}' "${K8S_STRIP_IMAGE}" 2>/dev/null)" || built=""
+    built="$(docker image inspect -f '{{index .Config.Labels "kindctl.commit"}}' "${K8S_STRIP_IMAGE}" 2>/dev/null)" || built=""
   fi
   if [ -z "${latest}" ]; then
     [ -n "${built}" ] || { echo "Cannot reach ${K8S_STRIP_REPO} and there is no local k8s-strip build."; exit 1; }
@@ -102,7 +102,7 @@ build_k8s_strip() {
     src="$(mktemp -d)"
     trap 'rm -rf "${src}"' EXIT
     git clone -q --depth 1 "${K8S_STRIP_REPO}" "${src}"
-    docker build --label "l8kind.commit=$(git -C "${src}" rev-parse HEAD)" -t "${K8S_STRIP_IMAGE}" "${src}/go"
+    docker build --label "kindctl.commit=$(git -C "${src}" rev-parse HEAD)" -t "${K8S_STRIP_IMAGE}" "${src}/go"
     mkdir -p "$(dirname "${K8S_STRIP_MANIFEST}")"
     cp "${src}/k8s/k8s-strip.yaml" "${K8S_STRIP_MANIFEST}"
   )
@@ -114,7 +114,7 @@ local_registry_up() {
   local name port node
   name="kind-registry-${CLUSTER_NAME}-local"
   LOCAL_REGISTRY="${name}:5000"
-  docker run -d --name "${name}" --label "l8kind.cluster=${CLUSTER_NAME}" --network kind \
+  docker run -d --name "${name}" --label "kindctl.cluster=${CLUSTER_NAME}" --network kind \
     --restart unless-stopped -p 127.0.0.1::5000 -e OTEL_TRACES_EXPORTER=none "${REGISTRY_IMAGE}" >/dev/null
   port="$(docker port "${name}" 5000/tcp | head -1)"
   port="${port##*:}"
@@ -134,7 +134,7 @@ TOML
 # Remove the registries and their images. Safe if there are none.
 registry_down() {
   local ids
-  ids="$(docker ps -aq --filter "label=l8kind.cluster=${CLUSTER_NAME}")"
+  ids="$(docker ps -aq --filter "label=kindctl.cluster=${CLUSTER_NAME}")"
   [ -n "${ids}" ] || return 0
   docker rm -f -v ${ids} >/dev/null
   echo "Registry caches for '${CLUSTER_NAME}' deleted."
@@ -298,7 +298,7 @@ cmd_start() {
 
 # Names of the clusters that have kindctl caches.
 managed_clusters() {
-  docker ps -a --filter label=l8kind.cluster --format '{{.Label "l8kind.cluster"}}' | sort -u
+  docker ps -a --filter label=kindctl.cluster --format '{{.Label "kindctl.cluster"}}' | sort -u
 }
 
 cmd_stop() {

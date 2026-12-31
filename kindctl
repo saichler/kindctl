@@ -1,0 +1,356 @@
+#!/usr/bin/env bash
+# Manage disposable KIND clusters: Cilium as the CNI, and nodes that pull images
+# through caches of their own, deleted together with the cluster. k8s-strip
+# removes CPU and memory requests and limits from every app pod.
+set -euo pipefail
+
+CILIUM_VERSION="v1.20.6"
+CILIUM_CLI_VERSION="v0.20.3"
+CILIUM_CLI_DIR="${HOME}/.cache/l8kind/cilium-cli-${CILIUM_CLI_VERSION}"
+CILIUM="${CILIUM_CLI_DIR}/cilium"
+# k8s-strip is built here, once, and served to each cluster by its own registry.
+K8S_STRIP_REPO="https://github.com/saichler/k8s-strip"
+K8S_STRIP_IMAGE="l8kind/k8s-strip:latest"
+K8S_STRIP_MANIFEST="${HOME}/.cache/l8kind/k8s-strip/k8s-strip.yaml"
+# Pull-through caches: one registry container per upstream, on the "kind" network.
+REGISTRY_IMAGE="registry:3"
+# upstream as written in image names | short name | upstream URL
+# To cache another registry, add a line.
+REGISTRY_MIRRORS="quay.io|quay|https://quay.io
+docker.io|dockerhub|https://registry-1.docker.io
+registry.k8s.io|k8s|https://registry.k8s.io
+ghcr.io|ghcr|https://ghcr.io"
+
+usage() {
+  cat <<TXT
+Usage: kindctl <command>
+  start <name> <control-plane-nodes> <worker-nodes> [--port P]...
+                  create a cluster. --port P publishes port P of the nodes that
+                  run apps (the workers, or the control planes without workers):
+                  the first on localhost:P, the next on localhost:P+1, ...
+  stop [name]     delete a cluster and its caches; the name may be left out
+                  when kindctl has only one cluster
+  list            list the KIND clusters; '*' marks the current kubectl context
+  set <name>      point kubectl at a cluster
+A name is lowercase letters, digits, '.' and '-'.
+TXT
+  exit 1
+}
+
+require() {
+  local tool
+  for tool in "$@"; do
+    command -v "${tool}" >/dev/null || { echo "${tool} not found in PATH"; exit 1; }
+  done
+}
+
+valid_name() { [[ "$1" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; }
+
+cluster_exists() {
+  local clusters
+  clusters="$(kind get clusters 2>/dev/null)"
+  grep -qxF "$1" <<<"${clusters}"
+}
+
+registry_pull_image() {
+  docker image inspect "${REGISTRY_IMAGE}" >/dev/null 2>&1 || docker pull "${REGISTRY_IMAGE}"
+}
+
+# Start the caches and point every node's containerd at them. Needs the cluster.
+registry_up() {
+  local nodes node upstream short url name
+  nodes="$(kind get nodes --name "${CLUSTER_NAME}" | grep -v external-load-balancer)"
+  while IFS='|' read -r upstream short url; do
+    name="kind-registry-${CLUSTER_NAME}-${short}"
+    docker run -d --name "${name}" --label "l8kind.cluster=${CLUSTER_NAME}" --network kind \
+      --restart unless-stopped -e "REGISTRY_PROXY_REMOTEURL=${url}" \
+      -e OTEL_TRACES_EXPORTER=none "${REGISTRY_IMAGE}" >/dev/null
+    for node in ${nodes}; do
+      docker exec -i "${node}" sh -c "mkdir -p /etc/containerd/certs.d/${upstream} && cat > /etc/containerd/certs.d/${upstream}/hosts.toml" <<TOML
+server = "${url}"
+
+[host."http://${name}:5000"]
+  capabilities = ["pull", "resolve"]
+TOML
+    done
+    # Fail now if the nodes cannot reach the cache: containerd would otherwise
+    # go straight to the upstream without saying so.
+    docker exec "${nodes%%$'\n'*}" curl -fsS --retry 10 --retry-delay 1 --retry-connrefused \
+      -o /dev/null "http://${name}:5000/v2/"
+    echo "Caching ${upstream} in ${name}"
+  done <<<"${REGISTRY_MIRRORS}"
+}
+
+# Clone and build k8s-strip, unless the local build is of the repo's latest
+# commit. The image records the commit it was built from in a label.
+build_k8s_strip() {
+  local latest built=""
+  require git
+  latest="$(git ls-remote "${K8S_STRIP_REPO}" HEAD | cut -f1)" || latest=""
+  if [ -f "${K8S_STRIP_MANIFEST}" ]; then
+    built="$(docker image inspect -f '{{index .Config.Labels "l8kind.commit"}}' "${K8S_STRIP_IMAGE}" 2>/dev/null)" || built=""
+  fi
+  if [ -z "${latest}" ]; then
+    [ -n "${built}" ] || { echo "Cannot reach ${K8S_STRIP_REPO} and there is no local k8s-strip build."; exit 1; }
+    echo "WARNING: cannot reach ${K8S_STRIP_REPO}; using the local build of ${built:0:7}, which may be old."
+    return 0
+  fi
+  [ "${built}" != "${latest}" ] || return 0
+
+  echo "Building k8s-strip ${latest:0:7} from ${K8S_STRIP_REPO}..."
+  (
+    src="$(mktemp -d)"
+    trap 'rm -rf "${src}"' EXIT
+    git clone -q --depth 1 "${K8S_STRIP_REPO}" "${src}"
+    docker build --label "l8kind.commit=$(git -C "${src}" rev-parse HEAD)" -t "${K8S_STRIP_IMAGE}" "${src}/go"
+    mkdir -p "$(dirname "${K8S_STRIP_MANIFEST}")"
+    cp "${src}/k8s/k8s-strip.yaml" "${K8S_STRIP_MANIFEST}"
+  )
+}
+
+# Start the cluster's temporary registry, which holds locally built images, and
+# push k8s-strip to it. Sets LOCAL_REGISTRY, the name the nodes pull from.
+local_registry_up() {
+  local name port node
+  name="kind-registry-${CLUSTER_NAME}-local"
+  LOCAL_REGISTRY="${name}:5000"
+  docker run -d --name "${name}" --label "l8kind.cluster=${CLUSTER_NAME}" --network kind \
+    --restart unless-stopped -p 127.0.0.1::5000 -e OTEL_TRACES_EXPORTER=none "${REGISTRY_IMAGE}" >/dev/null
+  port="$(docker port "${name}" 5000/tcp | head -1)"
+  port="${port##*:}"
+  curl -fsS --retry 10 --retry-delay 1 --retry-all-errors -o /dev/null "http://127.0.0.1:${port}/v2/"
+
+  docker tag "${K8S_STRIP_IMAGE}" "127.0.0.1:${port}/k8s-strip:latest"
+  docker push -q "127.0.0.1:${port}/k8s-strip:latest"
+  docker rmi "127.0.0.1:${port}/k8s-strip:latest" >/dev/null
+
+  for node in $(kind get nodes --name "${CLUSTER_NAME}" | grep -v external-load-balancer); do
+    docker exec -i "${node}" sh -c "mkdir -p /etc/containerd/certs.d/${LOCAL_REGISTRY} && cat > /etc/containerd/certs.d/${LOCAL_REGISTRY}/hosts.toml" <<TOML
+server = "http://${LOCAL_REGISTRY}"
+TOML
+  done
+}
+
+# Remove the registries and their images. Safe if there are none.
+registry_down() {
+  local ids
+  ids="$(docker ps -aq --filter "label=l8kind.cluster=${CLUSTER_NAME}")"
+  [ -n "${ids}" ] || return 0
+  docker rm -f -v ${ids} >/dev/null
+  echo "Registry caches for '${CLUSTER_NAME}' deleted."
+}
+
+# Fetch the pinned cilium CLI once, before anything is created.
+fetch_cilium_cli() {
+  if [ ! -x "${CILIUM}" ]; then
+    case "$(uname -m)" in
+      x86_64) ARCH=amd64 ;;
+      aarch64) ARCH=arm64 ;;
+      *) echo "unsupported architecture: $(uname -m)"; exit 1 ;;
+    esac
+    TARBALL="cilium-linux-${ARCH}.tar.gz"
+    URL="https://github.com/cilium/cilium-cli/releases/download/${CILIUM_CLI_VERSION}/${TARBALL}"
+    echo "Downloading cilium CLI ${CILIUM_CLI_VERSION}..."
+    mkdir -p "${CILIUM_CLI_DIR}"
+    (
+      cd "${CILIUM_CLI_DIR}"
+      curl -fsSLO "${URL}"
+      curl -fsSLO "${URL}.sha256sum"
+      sha256sum -c "${TARBALL}.sha256sum"
+      tar -xzf "${TARBALL}" cilium
+      rm "${TARBALL}" "${TARBALL}.sha256sum"
+    )
+  fi
+}
+
+# Deploy k8s-strip for all namespaces except the system ones (its "*"), and
+# return only once it is really stripping new pods. Needs KUBECTL.
+strip_up() {
+  local password i left
+  echo "Deploying k8s-strip..."
+  password="$(head -c 12 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  "${KUBECTL[@]}" create namespace k8s-strip
+  "${KUBECTL[@]}" -n k8s-strip create secret generic k8s-strip-admin \
+    --from-literal=username=admin --from-literal=password="${password}"
+  "${KUBECTL[@]}" -n k8s-strip create configmap k8s-strip-config \
+    --from-literal=config.yaml='namespaces: ["*"]'
+  sed "s#image: .*/k8s-strip:latest#image: ${LOCAL_REGISTRY}/k8s-strip:latest#" "${K8S_STRIP_MANIFEST}" |
+    "${KUBECTL[@]}" apply -f -
+  "${KUBECTL[@]}" -n k8s-strip rollout status deployment/k8s-strip --timeout=300s
+
+  for ((i = 0; ; i++)); do
+    left="$("${KUBECTL[@]}" -n default run k8s-strip-probe --image=probe --dry-run=server \
+      --overrides='{"spec":{"containers":[{"name":"k8s-strip-probe","image":"probe","resources":{"requests":{"cpu":"1"}}}]}}' \
+      -o jsonpath='{.spec.containers[0].resources.requests}' 2>/dev/null)" && [ -z "${left}" ] && break
+    [ "$i" -lt 60 ] || { echo "k8s-strip is not stripping new pods."; return 1; }
+    sleep 2
+  done
+  echo "k8s-strip is stripping requests and limits in all non-system namespaces."
+}
+
+config() {
+  cat <<YAML
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  disableDefaultCNI: true
+# etcd syncs every write to disk, which makes a KIND control plane slow, more so
+# with several etcd members on one disk. These clusters are disposable, so skip
+# it. A host crash or power loss can corrupt etcd: recreate the cluster then.
+kubeadmConfigPatches:
+  - |
+    kind: ClusterConfiguration
+    etcd:
+      local:
+        extraArgs:
+          - name: unsafe-no-fsync
+            value: "true"
+nodes:
+YAML
+  local i
+  for ((i = 0; i < CONTROL_PLANES; i++)); do
+    echo "  - role: control-plane"
+    [ "${WORKERS}" -gt 0 ] || port_mappings "$i"
+  done
+  for ((i = 0; i < WORKERS; i++)); do
+    echo "  - role: worker"
+    port_mappings "$i"
+  done
+}
+
+# The --port mappings of the i-th node that runs apps (PORTS, set by cmd_start).
+port_mappings() {
+  [ "${#PORTS[@]}" -gt 0 ] || return 0
+  local port
+  echo "    extraPortMappings:"
+  for port in "${PORTS[@]}"; do
+    echo "      - containerPort: ${port}"
+    echo "        hostPort: $((port + $1))"
+  done
+}
+
+cmd_start() {
+  [ $# -ge 3 ] || usage
+  valid_name "$1" || usage
+  [[ "$2" =~ ^[1-9][0-9]*$ ]] || usage
+  [[ "$3" =~ ^(0|[1-9][0-9]*)$ ]] || usage
+  CLUSTER_NAME="$1"
+  CONTROL_PLANES="$2"
+  WORKERS="$3"
+  shift 3
+  PORTS=()
+  local app_nodes="${WORKERS}"
+  [ "${app_nodes}" -gt 0 ] || app_nodes="${CONTROL_PLANES}"
+  while [ $# -gt 0 ]; do
+    [ "$1" = "--port" ] && [[ "${2:-}" =~ ^[1-9][0-9]{0,4}$ ]] || usage
+    [ $(($2 + app_nodes - 1)) -le 65535 ] || usage
+    PORTS+=("$2")
+    shift 2
+  done
+
+  require kind kubectl docker curl sha256sum tar
+
+  if cluster_exists "${CLUSTER_NAME}"; then
+    echo "KIND cluster '${CLUSTER_NAME}' already exists."
+    echo "Run 'kindctl stop ${CLUSTER_NAME}' first if you want to recreate it."
+    exit 1
+  fi
+
+  fetch_cilium_cli
+  registry_pull_image
+  build_k8s_strip
+
+  echo "Creating KIND cluster '${CLUSTER_NAME}' (${CONTROL_PLANES} control-plane, ${WORKERS} worker)..."
+  config | kind create cluster --name "${CLUSTER_NAME}" --config -
+
+  # Pin the target cluster instead of relying on the ambient context.
+  KUBECTL=(kubectl --context "kind-${CLUSTER_NAME}")
+
+  # KIND opens the control plane for pods only on a one-node cluster. Without
+  # workers, do the same for several control planes, or nothing can be scheduled.
+  if [ "${WORKERS}" -eq 0 ] && [ "${CONTROL_PLANES}" -gt 1 ]; then
+    "${KUBECTL[@]}" taint nodes --all node-role.kubernetes.io/control-plane:NoSchedule-
+  fi
+
+  registry_up
+  local_registry_up
+
+  echo "Installing Cilium ${CILIUM_VERSION}..."
+  # Pull Cilium's images on one node first, so they are cached before every other
+  # node asks for them at once.
+  FIRST_NODE="${CLUSTER_NAME}-control-plane"
+  IMAGES="$("${CILIUM}" install --context "kind-${CLUSTER_NAME}" --version "${CILIUM_VERSION}" --dry-run |
+    awk '$1 == "image:" || ($1 == "-" && $2 == "image:") { print $NF }' | tr -d '"' | sort -u)"
+  for image in ${IMAGES}; do
+    docker exec "${FIRST_NODE}" crictl pull "${image}"
+  done
+  "${CILIUM}" install --context "kind-${CLUSTER_NAME}" --version "${CILIUM_VERSION}"
+  "${CILIUM}" status --context "kind-${CLUSTER_NAME}" --wait --wait-duration 10m
+  "${KUBECTL[@]}" wait --for=condition=Ready nodes --all --timeout=300s
+  strip_up
+
+  "${KUBECTL[@]}" get nodes
+  echo ""
+  echo "KIND cluster '${CLUSTER_NAME}' is up with Cilium ${CILIUM_VERSION} and k8s-strip."
+  echo "k8s-strip UI (user admin): kubectl --context kind-${CLUSTER_NAME} -n k8s-strip port-forward service/k8s-strip-ui 9443:443"
+  echo "Its password: kubectl --context kind-${CLUSTER_NAME} -n k8s-strip get secret k8s-strip-admin -o jsonpath='{.data.password}' | base64 -d"
+}
+
+# Names of the clusters that have kindctl caches.
+managed_clusters() {
+  docker ps -a --filter label=l8kind.cluster --format '{{.Label "l8kind.cluster"}}' | sort -u
+}
+
+cmd_stop() {
+  [ $# -le 1 ] || usage
+  require kind docker
+  if [ $# -eq 1 ]; then
+    CLUSTER_NAME="$1"
+  else
+    CLUSTER_NAME="$(managed_clusters)"
+    if [ -z "${CLUSTER_NAME}" ] || [[ "${CLUSTER_NAME}" == *$'\n'* ]]; then
+      echo "Name the cluster to stop: kindctl stop <name>"
+      cmd_list
+      exit 1
+    fi
+  fi
+  valid_name "${CLUSTER_NAME}" || usage
+  if cluster_exists "${CLUSTER_NAME}"; then
+    kind delete cluster --name "${CLUSTER_NAME}"
+  else
+    echo "KIND cluster '${CLUSTER_NAME}' does not exist."
+  fi
+  registry_down
+}
+
+cmd_list() {
+  [ $# -eq 0 ] || usage
+  require kind kubectl docker
+  local clusters current name mark
+  clusters="$(kind get clusters 2>/dev/null)"
+  [ -n "${clusters}" ] || { echo "No KIND clusters."; return 0; }
+  current="$(kubectl config current-context 2>/dev/null || true)"
+  for name in ${clusters}; do
+    mark=" "
+    [ "kind-${name}" != "${current}" ] || mark="*"
+    echo "${mark} ${name} ($(kind get nodes --name "${name}" | grep -vc external-load-balancer) nodes)"
+  done
+}
+
+cmd_set() {
+  [ $# -eq 1 ] || usage
+  require kind
+  cluster_exists "$1" || { echo "KIND cluster '$1' does not exist."; exit 1; }
+  # Writes the cluster's context into the kubeconfig and makes it current.
+  kind export kubeconfig --name "$1"
+}
+
+command="${1:-}"
+[ $# -eq 0 ] || shift
+case "${command}" in
+  start) cmd_start "$@" ;;
+  stop) cmd_stop "$@" ;;
+  list) cmd_list "$@" ;;
+  set) cmd_set "$@" ;;
+  *) usage ;;
+esac

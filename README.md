@@ -47,7 +47,7 @@ installer again to update.
 | `kindctl stop [name]` | Delete a cluster and its caches |
 | `kindctl list` | List KIND clusters; `*` marks the current kubectl context |
 | `kindctl set <name>` | Point kubectl at a cluster |
-| `kindctl test [dir]` | Run a project's end-to-end tests ([below](#end-to-end-tests)) |
+| `kindctl test [dir] [name]` | Run a project's end-to-end tests ([below](#end-to-end-tests)) |
 
 A cluster name consists of lowercase letters, digits, `.` and `-`, and starts and
 ends with a letter or digit. The name may be omitted from `stop` when `kindctl`
@@ -82,12 +82,17 @@ kubectl --context kind-<name> -n k8s-strip get secret k8s-strip-admin \
 
 ```bash
 cd <project>/e2e
-kindctl test
+kindctl test              # all the tests
+kindctl test TestName     # one test
 ```
+
+With a test name, only the suites that have it are deployed and run. The cluster
+and the images are made as for a full run.
 
 Every run creates a new cluster (`e2e-<project>`), builds the images, runs every
 suite on freshly deployed pods and removes the cluster. It shows the status of
-each step and test, and ends with what failed. The reports, logs and pod logs are
+each step and test, and ends with what failed. Subtests are part of their test:
+their output is shown under it. The reports, logs and pod logs are
 kept in `~/.cache/kindctl/test/<project>/`. It also needs `go` and `setsid`.
 
 There is no configuration file; the layout of the directory says what to run:

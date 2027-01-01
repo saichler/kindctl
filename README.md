@@ -47,6 +47,7 @@ installer again to update.
 | `kindctl stop [name]` | Delete a cluster and its caches |
 | `kindctl list` | List KIND clusters; `*` marks the current kubectl context |
 | `kindctl set <name>` | Point kubectl at a cluster |
+| `kindctl test [dir]` | Run a project's end-to-end tests ([below](#end-to-end-tests)) |
 
 A cluster name consists of lowercase letters, digits, `.` and `-`, and starts and
 ends with a letter or digit. The name may be omitted from `stop` when `kindctl`
@@ -76,6 +77,38 @@ kubectl --context kind-<name> -n k8s-strip port-forward service/k8s-strip-ui 944
 kubectl --context kind-<name> -n k8s-strip get secret k8s-strip-admin \
   -o jsonpath='{.data.password}' | base64 -d
 ```
+
+## End-to-end tests
+
+```bash
+cd <project>/e2e
+kindctl test
+```
+
+Every run creates a new cluster (`e2e-<project>`), builds the images, runs every
+suite on freshly deployed pods and removes the cluster. It shows the status of
+each step and test, and ends with what failed. The reports, logs and pod logs are
+kept in `~/.cache/kindctl/test/<project>/`. It also needs `go` and `setsid`.
+
+There is no configuration file; the layout of the directory says what to run:
+
+| Path | Meaning |
+| --- | --- |
+| `*_test.go` | `//go:build e2e && <suite>` puts the tests in a suite |
+| `pods/<name>/Dockerfile` | Built as `e2e/<name>:latest` and loaded into the cluster |
+| `k8s/` | Manifests, deployed afresh before every suite |
+| `cluster` | Optional: `<control-planes> <workers>`, default `1 3` |
+
+The tests find the cluster's name in `E2E_CLUSTER`. Manifests use
+`imagePullPolicy: Never` for the images built from `pods/`.
+
+The build context of the Dockerfiles is the e2e directory. `COPY --from=<repo>`,
+where `<repo>` is not a build stage, takes files from a repository: the project
+itself, the directory next to it, or a clone from the same GitHub owner. Give an
+image used this way a tag or a registry (`--from=alpine:3`), so it is not taken
+for a repository.
+
+Set `NOCACHE=1` to build the images without Docker's cache.
 
 ## How it works
 

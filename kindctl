@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Manage disposable KIND clusters: Cilium as the CNI, and nodes that pull images
 # through caches of their own, deleted together with the cluster. k8s-strip
-# removes CPU and memory requests and limits from every app pod.
+# removes CPU and memory requests and limits from every app pod. "kindctl test"
+# runs a project's end-to-end tests on a new cluster.
 set -euo pipefail
 
 CILIUM_VERSION="v1.20.6"
@@ -32,6 +33,8 @@ Usage: kindctl <command>
                   when kindctl has only one cluster
   list            list the KIND clusters; '*' marks the current kubectl context
   set <name>      point kubectl at a cluster
+  test [dir]      run the end-to-end tests of the e2e directory (default: the
+                  current one) on a new cluster, which is removed afterwards
 A name is lowercase letters, digits, '.' and '-'.
 TXT
   exit 1
@@ -345,6 +348,377 @@ cmd_set() {
   kind export kubeconfig --name "$1"
 }
 
+# ---- kindctl test ---------------------------------------------------------
+# Runs the end-to-end tests of a project from its e2e directory, by convention:
+#   *_test.go              "//go:build e2e && <suite>" puts the tests in a suite
+#   pods/<name>/Dockerfile built as e2e/<name>:latest and loaded into the cluster
+#   k8s/                   the manifests, deployed afresh before every suite
+#   cluster                optional: "<control-planes> <workers>", default "1 3"
+# A "COPY --from=<repo>" in a Dockerfile, where <repo> is not a stage, is the
+# project itself or another repository: the directory next to the project, or a
+# clone from the same GitHub owner.
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+TEST_CACHE="${HOME}/.cache/kindctl/test"
+
+# The names of the build contexts that a Dockerfile takes from repositories
+repos_of() {
+  local stages
+  stages="$(awk 'toupper($1) == "FROM" { for (i = 2; i < NF; i++) if (toupper($i) == "AS") print $(i + 1) }' "$1")"
+  { grep -oE -- '--from=[^[:space:]]+' "$1" || true; } | cut -d= -f2 | { grep -vE '[/:]|^[0-9]+$' || true; } |
+    { grep -vxF -e "${stages:-.}" || true; } | sort -u
+}
+
+# repo_dir <name>: prints the directory of a repository the project needs
+repo_dir() {
+  local dir origin
+  if [ "$1" = "${PROJECT}" ]; then
+    echo "${ROOT}"
+    return 0
+  fi
+  dir="$(dirname "${ROOT}")/$1"
+  if [ ! -d "${dir}" ]; then
+    dir="${TEST_CACHE}/repos/$1"
+    echo "getting $1 from GitHub..." >&2
+    if [ -d "${dir}" ]; then
+      git -C "${dir}" pull -q --ff-only >&2
+    else
+      origin="$(git -C "${ROOT}" remote get-url origin)"
+      git clone -q "${origin%/*}/$1" "${dir}" >&2
+    fi
+  fi
+  (cd "${dir}" && pwd)
+}
+
+# Builds the images of the e2e directory (the current one) and loads them
+cmd__images() {
+  local cluster="$1" dockerfile name repo dir
+  local contexts
+  ROOT="$(git rev-parse --show-toplevel)"
+  PROJECT="$(basename "${ROOT}")"
+  for dockerfile in pods/*/Dockerfile; do
+    name="$(basename "$(dirname "${dockerfile}")")"
+    contexts=()
+    for repo in $(repos_of "${dockerfile}"); do
+      dir="$(repo_dir "${repo}")"
+      contexts+=(--build-context "${repo}=${dir}")
+    done
+    # NOCACHE=1 fetches again what a cached build would reuse
+    docker build ${NOCACHE:+--no-cache} -f "${dockerfile}" "${contexts[@]}" -t "e2e/${name}:latest" .
+    kind load docker-image --name "${cluster}" "e2e/${name}:latest"
+  done
+}
+
+# The pods' namespaces that are not the cluster's own
+app_objects() {
+  kubectl --context "kind-$1" get "$2" -A --no-headers \
+    -o custom-columns=NS:.metadata.namespace,NAME:.metadata.name 2>/dev/null |
+    awk '$1 !~ /^(kube-.*|k8s-strip|local-path-storage|cilium.*)$/'
+}
+
+# Deploys the manifests of the e2e directory with new pods
+cmd__deploy() {
+  local cluster="$1" kind namespace name
+  kubectl --context "kind-${cluster}" delete -f k8s --ignore-not-found --wait
+  kubectl --context "kind-${cluster}" apply -f k8s
+  for kind in daemonset deployment statefulset; do
+    while read -r namespace name; do
+      kubectl --context "kind-${cluster}" -n "${namespace}" rollout status "${kind}/${name}" --timeout=300s
+    done < <(app_objects "${cluster}" "${kind}")
+  done
+  kubectl --context "kind-${cluster}" get pods -A -o wide
+}
+
+job="" # the process group of the command that is running
+ticks=0
+[ -t 1 ] && TTY=1 || TTY=""
+
+# start <log> <command...>: runs the command in the background, in its own
+# process group, so that an interrupted run can stop all of it
+start() {
+  local log="$1"
+  shift
+  setsid "$@" >"${log}" 2>&1 </dev/null &
+  job=$!
+}
+
+# status <text>: the live line, updated in place with a spinner. Without a
+# terminal it is printed every 15 seconds.
+status() {
+  local spin='|/-\' width
+  ticks=$((ticks + 1))
+  if [ -n "${TTY}" ]; then
+    width="$(tput cols 2>/dev/null || echo 80)"
+    local line="  ${spin:$((ticks % 4)):1} $1"
+    printf '\r\033[K%s' "${line:0:$((width - 1))}"
+  elif [ $((ticks % 15)) -eq 0 ]; then
+    echo "  ... $1"
+  fi
+}
+
+# line <text>: a final line, in place of the live one
+line() {
+  [ -z "${TTY}" ] || printf '\r\033[K'
+  echo "  $1"
+}
+
+clock() { printf '%02d:%02d' $(($1 / 60)) $(($1 % 60)); }
+
+# The last thing a log says
+last_of() {
+  tail -n 5 "$1" 2>/dev/null | tr '\r' '\n' | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' |
+    tr -cd '[:print:]\n' | grep -v '^ *$' | tail -n 1 || true
+}
+
+# step <title> <log> <command...>
+step() {
+  local title="$1" log="$2" began="${SECONDS}"
+  shift 2
+  start "${log}" "$@"
+  while kill -0 "${job}" 2>/dev/null; do
+    status "${title} $(clock $((SECONDS - began)))  $(last_of "${log}")"
+    sleep 1
+  done
+  if wait "${job}"; then
+    line "${title} ... done ($(clock $((SECONDS - began))))"
+  else
+    line "${title} ... FAILED ($(clock $((SECONDS - began)))), see ${log}"
+    return 1
+  fi
+}
+
+# summary <report>: the counts, and every test that failed or did not run, with
+# the reason. It is the last thing a run shows.
+summary() {
+  awk '
+    function add(text) { bad[++bads] = text }
+    /^=== / { suite = $2; test = ""; block = ""; next }
+    /^FAILED:|^All the suites/ { exit }
+    /^  PASS / { passed++; test = ""; block = ""; next }
+    /^  SKIP / { skipped++; test = ""; block = ""; next }
+    /^  FAIL / { failed++; add("FAIL     " suite " / " $2); test = bads; block = ""; next }
+    /^  NOT RUN / { notrun++; add("NOT RUN  " suite " / " $3); test = ""; block = ""; next }
+    /^  DEPLOY FAILED/ { add("FAIL     " suite ": the deploy failed"); block = bads; next }
+    /^  No test ran:/ { add("FAIL     " suite ": no test ran"); block = bads; next }
+    /^  The test process crashed:/ { add("FAIL     " suite ": the test process crashed"); block = bads; test = ""; next }
+    /^      / && NF {
+      line = $0; sub(/^ +/, "", line)
+      if (block != "") reason[block] = line
+      else if (test != "") reason[test] = line
+    }
+    END {
+      printf "\n==================== RESULT ====================\n"
+      printf "%d passed, %d failed, %d not run, %d skipped\n", passed, failed, notrun, skipped
+      for (i = 1; i <= bads; i++) {
+        print "  " bad[i]
+        if (i in reason) print "             " reason[i]
+      }
+    }' "$1"
+}
+
+# Stops what is still running and removes the cluster
+test_cleanup() {
+  if [ -n "${job}" ] && kill -0 "${job}" 2>/dev/null; then
+    echo ""
+    echo "Interrupted, stopping..."
+    kill -TERM -- "-${job}" 2>/dev/null || true
+    wait "${job}" 2>/dev/null || true
+  fi
+  step "removing the cluster ${CLUSTER}" "${REPORT}/cluster-remove.log" "${SELF}" stop "${CLUSTER}" || true
+  if [ -f "${REPORT}/report.txt" ]; then
+    summary "${REPORT}/report.txt"
+    if [ -z "${failed}" ]; then
+      echo "ALL PASSED"
+    else
+      echo "FAILED. Details: ${REPORT}/report.txt"
+    fi
+  fi
+}
+
+# The build tags of a suite; "e2e" alone is the suite of a project without suites
+tags_of() { if [ "$1" = "e2e" ]; then echo "e2e"; else echo "e2e,$1"; fi; }
+
+# The names of the tests of a suite, whether they ran or not
+tests_of() {
+  local file
+  for file in *_test.go; do
+    if grep -qE "^//go:build e2e( && $1)?\$" "${file}"; then
+      sed -n 's/^func \(Test[A-Za-z0-9_]*\)(t \*testing.T).*/\1/p' "${file}"
+    fi
+  done
+}
+
+# run_tests <suite>: runs the tests of the suite, showing each result as it comes
+# and, until then, the test that is running and for how long
+run_tests() {
+  local log="${REPORT}/$1.log" total began="${SECONDS}" since="${SECONDS}"
+  local shown=0 current="" now running number alive=1
+  total="$(tests_of "$1" | wc -l)"
+  start "${log}" env E2E_CLUSTER="${CLUSTER}" GO111MODULE="${GOMODE}" \
+    go test -tags="$(tags_of "$1")" -count=1 -v -timeout=30m .
+  while [ -n "${alive}" ]; do
+    kill -0 "${job}" 2>/dev/null || alive=""
+    # The results that came since the last look
+    while read -r _ result name took; do
+      line "$(printf '%-8s %s %s' "${result%:}" "${name}" "${took}")"
+      shown=$((shown + 1))
+    done < <(grep -E '^ *--- (PASS|FAIL|SKIP): ' "${log}" | tail -n +$((shown + 1)))
+    read -r number running < <(awk '
+      /^=== RUN / { name = $3; n++ }
+      /^ *--- (PASS|FAIL|SKIP): / { if ($3 == name) name = "" }
+      END { print n + 0, name }' "${log}") || true
+    if [ "${running}" != "${current}" ]; then
+      current="${running}"
+      since="${SECONDS}"
+    fi
+    if [ -n "${alive}" ]; then
+      now="${SECONDS}"
+      if [ -n "${current}" ]; then
+        status "running  ${current} (${number} of ${total}) $(clock $((now - since)))"
+      else
+        status "compiling and setting up $(clock $((now - began)))"
+      fi
+      sleep 1
+    fi
+  done
+  [ -z "${current}" ] || line "$(printf '%-8s %s (did not finish)' FAIL "${current}")"
+  [ -z "${TTY}" ] || printf '\r\033[K'
+  wait "${job}"
+}
+
+# report_suite <suite>: prints the result of each test of the suite, with the
+# output of the ones that failed
+report_suite() {
+  local log="${REPORT}/$1.log"
+  echo ""
+  echo "=== $1"
+  if [ ! -f "${log}" ]; then
+    echo "  DEPLOY FAILED, no test ran. The end of ${REPORT}/$1-deploy.log:"
+    tail -n 5 "${REPORT}/$1-deploy.log" | sed 's/^/      /'
+    return 0
+  fi
+  awk -v expected="$(tests_of "$1" | tr '\n' ' ')" '
+    /^=== (RUN|CONT|PAUSE|NAME) / { current = $3; if ($2 == "RUN") started[current] = 1; next }
+    /^ *--- (PASS|FAIL|SKIP): / {
+      name = $3; result[name] = substr($2, 1, length($2) - 1); took[name] = $4; current = ""; next
+    }
+    /^(panic:|fatal error:)/ { crashed = 1 }
+    crashed { if (NF && crashLines++ < 5) crash = crash "      " $0 "\n"; next }
+    current != "" { lines[current, ++n[current]] = $0; next }
+    !/^(PASS|FAIL|ok|exit status)/ { other = other "      " $0 "\n" }
+    END {
+      count = split(expected, names, " ")
+      for (i = 1; i <= count; i++) {
+        name = names[i]
+        if (name in result) printf "  %-8s %s %s\n", result[name], name, took[name]
+        else if (name in started) printf "  %-8s %s (did not finish)\n", "FAIL", name
+        else printf "  %-8s %s\n", "NOT RUN", name
+        if (result[name] == "FAIL" || (name in started && !(name in result)))
+          for (j = (n[name] > 5 ? n[name] - 4 : 1); j <= n[name]; j++) print "      " lines[name, j]
+        if (name in started) ran++
+      }
+      if (crash != "") printf "  The test process crashed:\n%s", crash
+      if (ran == 0 && other != "") printf "  No test ran:\n%s", other
+    }' "${log}"
+}
+
+# The logs of the pods, before the next deployment removes them
+save_pod_logs() {
+  local dir="${REPORT}/$1-pods" namespace pod
+  mkdir -p "${dir}"
+  echo "  saving the pod logs..."
+  kubectl --context "kind-${CLUSTER}" get pods -A -o wide >"${dir}/pods.txt" 2>&1 || true
+  while read -r namespace pod; do
+    kubectl --context "kind-${CLUSTER}" -n "${namespace}" logs "${pod}" --all-containers \
+      >"${dir}/${namespace}-${pod}.log" 2>&1 || true
+  done < <(app_objects "${CLUSTER}" pods)
+}
+
+cmd_test() {
+  [ $# -le 1 ] || usage
+  require docker kind kubectl go git curl sha256sum tar setsid
+  docker info >/dev/null 2>&1 || { echo "Docker is not running, or your user cannot use it"; exit 1; }
+  cd "${1:-.}"
+
+  local suite control workers repos dockerfile repo dir gomod
+  grep -qsE '^//go:build e2e' ./*_test.go ||
+    { echo "No test with '//go:build e2e' in $(pwd); run kindctl test in the e2e directory"; exit 1; }
+  compgen -G 'pods/*/Dockerfile' >/dev/null || { echo "No pods/<name>/Dockerfile in $(pwd)"; exit 1; }
+  [ -d k8s ] || { echo "No k8s directory with manifests in $(pwd)"; exit 1; }
+  ROOT="$(git rev-parse --show-toplevel)" || { echo "$(pwd) is not in a git repository"; exit 1; }
+  PROJECT="$(basename "${ROOT}")"
+
+  CLUSTER="$(printf 'e2e-%s' "${PROJECT}" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9.-' '-')"
+  read -r control workers < <(cat cluster 2>/dev/null || echo "1 3") || true
+  SUITES="$(sed -n 's|^//go:build e2e && \([A-Za-z0-9_]*\)$|\1|p' ./*_test.go | sort -u | tr '\n' ' ')"
+  SUITES="${SUITES:-e2e}"
+  # Module mode only with a go.mod of the repository, not one a script left there
+  gomod="$(go env GOMOD)"
+  GOMODE=off
+  if [ -f "${gomod}" ] && [ "${gomod}" != /dev/null ] &&
+    git ls-files --error-unmatch "${gomod}" >/dev/null 2>&1; then
+    GOMODE=on
+  fi
+
+  repos="$(for dockerfile in pods/*/Dockerfile; do repos_of "${dockerfile}"; done | sort -u)"
+  echo "=== ${PROJECT}"
+  echo "  suites:       ${SUITES}"
+  echo "  images:       $(for dockerfile in pods/*/Dockerfile; do basename "$(dirname "${dockerfile}")"; done | tr '\n' ' ')"
+  for repo in ${repos}; do
+    dir="$(repo_dir "${repo}")"
+    echo "  repository:   ${repo} (${dir})"
+  done
+  echo "  cluster:      ${CLUSTER}, ${control} control plane, ${workers} workers"
+
+  REPORT="${TEST_CACHE}/${PROJECT}/$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "${REPORT}"
+  failed=""
+
+  echo "=== cluster"
+  # A cluster left by an interrupted run is removed, never used
+  step "removing any previous ${CLUSTER} cluster" "${REPORT}/cluster-remove.log" \
+    "${SELF}" stop "${CLUSTER}" || exit 1
+  # Removed however the run ends
+  trap test_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  if ! step "creating the cluster ${CLUSTER}" "${REPORT}/cluster.log" \
+    "${SELF}" start "${CLUSTER}" "${control}" "${workers}"; then
+    tail -n 5 "${REPORT}/cluster.log" | sed 's/^/      /'
+    exit 1
+  fi
+  if ! step "building the images" "${REPORT}/images.log" "${SELF}" _images "${CLUSTER}"; then
+    tail -n 5 "${REPORT}/images.log" | sed 's/^/      /'
+    exit 1
+  fi
+
+  for suite in ${SUITES}; do
+    echo "=== ${suite}"
+    # Each suite starts from fresh processes: tests leave state behind
+    if ! step "deploying" "${REPORT}/${suite}-deploy.log" "${SELF}" _deploy "${CLUSTER}"; then
+      failed="${failed} ${suite}"
+      save_pod_logs "${suite}"
+    elif ! run_tests "${suite}"; then
+      failed="${failed} ${suite}"
+      save_pod_logs "${suite}"
+    fi
+  done
+
+  {
+    echo "==================== REPORT ===================="
+    for suite in ${SUITES}; do
+      report_suite "${suite}"
+    done
+    echo ""
+    if [ -z "${failed}" ]; then
+      echo "All the suites passed."
+    else
+      echo "FAILED:${failed}"
+    fi
+    echo "This report, the full output and the pod logs: ${REPORT}"
+  } | tee "${REPORT}/report.txt"
+  [ -z "${failed}" ]
+}
+
 command="${1:-}"
 [ $# -eq 0 ] || shift
 case "${command}" in
@@ -352,5 +726,8 @@ case "${command}" in
   stop) cmd_stop "$@" ;;
   list) cmd_list "$@" ;;
   set) cmd_set "$@" ;;
+  test) cmd_test "$@" ;;
+  _images) cmd__images "$@" ;;
+  _deploy) cmd__deploy "$@" ;;
   *) usage ;;
 esac

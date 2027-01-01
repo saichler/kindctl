@@ -11,6 +11,7 @@ import (
 	"github.com/saichler/l8bus/go/overlay/protocol"
 	"github.com/saichler/l8test/go/infra/t_service"
 	"github.com/saichler/l8types/go/ifs"
+	"github.com/saichler/l8types/go/testtypes"
 	"github.com/saichler/l8types/go/types/l8health"
 )
 
@@ -86,6 +87,10 @@ func (this *Agent) Handler(defaultName string) http.Handler {
 	on("GET /counters", counters)
 	on("POST /activate", activate)
 	on("POST /send", send)
+	on("POST /connect", connect)
+	on("POST /claim", claim)
+	on("POST /multipart/reassembly", reassembly)
+	on("POST /multipart/timeout", partTimeout)
 	on("POST /oversize", func(ep *endpoint, w http.ResponseWriter, r *http.Request) {
 		// Larger than the maximum: sending it drops the socket, and the vnic reconnects
 		ep.nic.SendMessage(make([]byte, ep.nic.Resources().SysConfig().MaxDataSize+1))
@@ -205,18 +210,25 @@ func counters(ep *endpoint, w http.ResponseWriter, r *http.Request) {
 		"get": h.GetN(), "delete": h.DeleteN(), "failed": h.FailedN()})
 }
 
-// activate adds a plain test service, voting in elections when stateful.
+// activate adds a plain test service, voting in elections when stateful. A
+// service of a group does not vote when noVoter is set.
 func activate(ep *endpoint, w http.ResponseWriter, r *http.Request) {
 	spec := struct {
 		Service  string `json:"service"`
 		Stateful bool   `json:"stateful"`
+		Group    string `json:"group"`
+		NoVoter  bool   `json:"noVoter"`
 	}{}
 	if err := json.NewDecoder(r.Body).Decode(&spec); err != nil {
 		fail(w, http.StatusBadRequest, err)
 		return
 	}
 	sla := ifs.NewServiceLevelAgreement(&t_service.TestServiceHandler{}, spec.Service, 0, spec.Stateful, nil)
-	sla.SetVoter(spec.Stateful)
+	sla.SetVoter(spec.Stateful && !spec.NoVoter)
+	if spec.Group != "" {
+		sla.SetServiceGroup(spec.Group)
+	}
+	ep.nic.Resources().Registry().Register(&testtypes.TestProto{})
 	if err := ep.activate(sla, ep.nic.Resources().SysConfig().LocalAlias); err != nil {
 		fail(w, http.StatusInternalServerError, err)
 		return

@@ -11,7 +11,7 @@ import (
 )
 
 type sendSpec struct {
-	// Mode is multicast, unicast, request or roundrobin
+	// Mode is multicast, unicast, leader, request or roundrobin
 	Mode        string `json:"mode"`
 	Destination string `json:"destination"`
 	Service     string `json:"service"`
@@ -57,6 +57,8 @@ func send(ep *endpoint, w http.ResponseWriter, r *http.Request) {
 	switch spec.Mode {
 	case "multicast":
 		err = ep.nic.Multicast(spec.Service, spec.Area, ifs.POST, pb)
+	case "leader":
+		err = ep.nic.Leader(spec.Service, spec.Area, ifs.POST, pb)
 	case "unicast":
 		for i := 0; i < max(spec.Count, 1) && err == nil; i++ {
 			if spec.Count > 0 {
